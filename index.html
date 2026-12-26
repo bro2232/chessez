@@ -171,7 +171,7 @@ async function tap(i){
   if(sel!==null&&moves(S,sel).some(m=>m.to===i)){
     const f=sel;let promo;
     if(S.b[f].toLowerCase()==='p'&&(i<8||i>55))promo=await ask('Во что превратить пешку?',[['Ферзь','q'],['Ладья','r'],['Слон','b'],['Конь','n']]);
-    if(mode==='online'){sel=null;ref.child('moves/'+hist.length).set({f,to:i,promo:promo||''})}
+    if(mode==='online'){sel=null;ref.child('moves/'+hist.length).set({f,to:i,promo:promo||'',at:firebase.database.ServerValue.TIMESTAMP})}
     else play(f,i,promo);
     return;
   }
@@ -187,9 +187,20 @@ function beep(){if(!$('sound').checked)return;try{ac=ac||new AudioContext();cons
 function finish(text){if(mode==='online')ref.child('end').set(text);else{over=text;render()}}
 
 // ---------- онлайн ----------
+let tc='5+0',wkey='waiting/5+0',stamp=0;
+function listen(t){mode='online';reset();share();
+    ref.child('moves').on('child_added',s=>{const m=s.val();if(+s.key===hist.length){stamp=m.at;play(m.f,m.to,m.promo)}});
+    ref.child('end').on('value',s=>{if(s.val()){over=s.val();render()}});
+    ref.child('draw').on('value',async s=>{const by=s.val();if(!by||by===me||over)return;
+      const yes=await ask('Соперник предлагает ничью',[['Принять',true],['Отклонить',false]]);
+      ref.child('draw').remove();if(yes)finish('Ничья по согласию')});
+    if(t)return;
+    ref.child('gone').on('value',s=>{const v=s.val();if(!v||over)return;const lost=v.w?'w':'b';over='Победили '+(lost==='w'?'чёрные':'белые')+': обрыв связи';render()});
+    ref.child('gone/'+me).onDisconnect().set(true);
+}
 function leave(){
-  if(ref){ref.off();if(mode==='online'&&!over){if(hist.length>1)rate(0);ref.child('end').set('Соперник вышел из игры')}ref=null}
-  if(db&&mode==='wait')db.ref('waiting').transaction(v=>v===myId?null:v);
+  if(ref){ref.off();if(mode==='online'&&!over){if(hist.length>1)rate(0);ref.child('end').set('Победили '+(me==='w'?'чёрные':'белые')+': игрок покинул партию')}ref=null}
+  if(db&&mode==='wait')db.ref(wkey).transaction(v=>v===myId?null:v);
 }
 async function find(){
   if(!firebaseConfig.databaseURL){$('status').textContent='Сначала вставьте настройки Firebase в код';return}
@@ -198,20 +209,12 @@ async function find(){
   mode='wait';reset();$('status').textContent='Ищем соперника…';
   myId=db.ref('games').push().key;
   let taken=null;
-  const w=db.ref('waiting');
+  wkey='waiting/'+tc;const w=db.ref(wkey);
   const res=await w.transaction(v=>{taken=v;return v===null?myId:null},undefined,false);
   if(!res.committed)return find();
   const host=res.snapshot.val()===myId;
   me=host?'w':'b';ref=db.ref('games/'+(host?myId:taken));
-  const begin=()=>{mode='online';reset();share();
-    ref.child('moves').on('child_added',s=>{const m=s.val();if(+s.key===hist.length)play(m.f,m.to,m.promo)});
-    ref.child('end').on('value',s=>{if(s.val()){over=s.val();render()}});
-    ref.child('draw').on('value',async s=>{const by=s.val();if(!by||by===me||over)return;
-      const yes=await ask('Соперник предлагает ничью',[['Принять',true],['Отклонить',false]]);
-      ref.child('draw').remove();if(yes)finish('Ничья по согласию')});
-    ref.child('gone').on('value',s=>{if(s.val()&&!over){over='Соперник отключился';render()}});
-    ref.child('gone').onDisconnect().set(true);
-  };
+  const begin=()=>listen(false);
   if(host){w.onDisconnect().remove();ref.child('joined').on('value',s=>{if(s.val()){w.onDisconnect().cancel();ref.child('joined').off();begin()}})}
   else{await ref.child('joined').set(true);begin()}
 }
@@ -222,7 +225,7 @@ $('resign').onclick=async()=>{
   if(over||mode==='wait'||!await ask('Сдаться?',[['Да',true],['Нет',false]]))return;
   const loser=mode==='online'?me:S.t, win=other(loser);
   const bare=S.b.every(p=>p===' '||color(p)!==win||p.toLowerCase()==='k');
-  finish(bare?'Ничья: у соперника нечем ставить мат':'Победили '+(win==='w'?'белые':'чёрные')+': соперник сдался');
+  finish(bare?'Ничья: у соперника нечем ставить мат':'Победили '+(win==='w'?'белые':'чёрные')+': сдача');
 };
 $('draw').onclick=async()=>{
   if(over||mode==='wait')return;
@@ -388,9 +391,287 @@ $('wallOff').onclick=()=>{setWall('');try{localStorage.removeItem('chessWall')}c
 window.find_=window.find0;go('home');render();
 })();
 </script>
+<style>.big{font:800 26px system-ui,sans-serif}.clk{margin-left:auto;font:700 26px monospace;background:#0007;border-radius:8px;padding:4px 10px}.t{cursor:pointer}</style>
 <script>
 (()=>{
-const D=`Шахматы онлайн|Online chess
+const TC={'1+0':'🚀 Пуля','3+0':'⚡ Блиц','3+2':'⚡ Блиц','5+0':'⚡ Блиц','10+0':'⏱️ Рапид','15+10':'⏱️ Рапид'};
+const opts=Object.keys(TC).map(k=>`<option value="${k}">${k} ${TC[k]}</option>`).join('');
+let clk,inc,lastAt,offset=0,flagged=false,watching=false;
+const now=()=>Date.now()+offset;
+const setClock=()=>{const [m,i]=tc.split('+');clk={w:m*60000,b:m*60000};inc=i*1000;lastAt=0;flagged=false};
+const r0=reset;reset=()=>{setClock();r0()};
+const p0=play;play=(f,to,promo)=>{const n=hist.length,c=S.t,at=stamp||now();p0(f,to,promo);
+  if(hist.length>n){if(n)clk[c]-=at-lastAt;clk[c]+=inc;lastAt=at}stamp=0};
+setInterval(()=>{
+  if(mode==='wait'||!clk)return;
+  if(db&&!watching){watching=true;db.ref('.info/serverTimeOffset').on('value',s=>offset=s.val()||0)}
+  const down=mode==='online'?me:(flipped?'b':'w');
+  for(const [id,c] of [['bot',down],['top',other(down)]]){
+    const left=clk[c]-(!over&&hist.length&&S.t===c?now()-lastAt:0),sec=Math.max(0,Math.ceil(left/1000));
+    let e=$(id).querySelector('.clk');if(!e){e=document.createElement('span');e.className='clk';$(id).append(e)}
+    const txt=Math.floor(sec/60)+':'+String(sec%60).padStart(2,'0');if(e.textContent!==txt)e.textContent=txt;
+    if(left<=0&&!over&&!flagged&&(mode!=='online'||c===me||left<-2000)){
+      flagged=true;const win=other(c),bare=S.b.every(p=>p===' '||color(p)!==win||p.toLowerCase()==='k');
+      finish(bare?'Ничья: время вышло, а мат поставить нечем':'Победили '+(win==='w'?'белые':'чёрные')+': время вышло');
+    }
+  }
+},200);
+const sel1=document.createElement('select');sel1.innerHTML=opts;sel1.value=tc;
+sel1.onchange=()=>{tc=sel1.value;if(mode==='local')reset()};
+const h=document.createElement('h2');h.textContent='Время на партию';
+$('games').previousElementSibling.before(h,sel1);
+
+// ---------- турниры ----------
+let pid;try{pid=localStorage.chessPid}catch(e){}
+if(!pid){pid='p'+Math.random().toString(36).slice(2,11);try{localStorage.chessPid=pid}catch(e){}}
+const view=document.createElement('section');view.className='view';
+view.innerHTML=`<h2>Турниры</h2><div class="card"><select id="ttype"><option value="swiss">Швейцарка</option><option value="arena">Арена</option></select> <select id="ttc">${opts}</select> <select id="trounds"><option value="3">Туров: 3</option><option value="5">Туров: 5</option><option value="7">Туров: 7</option></select> <select id="tmin" hidden><option value="15">Минут: 15</option><option value="30">Минут: 30</option><option value="60">Минут: 60</option></select> <button class="btn main" id="tnew">Создать турнир</button></div><div class="card" id="tlist"></div><div class="card" id="tone" hidden></div>`;
+$('app').append(view);
+const nav=document.querySelector('nav'),tab=document.createElement('button');tab.innerHTML='<i>🏆</i>Турниры';nav.children[1].after(tab);
+nav.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;
+  view.classList.toggle('on',b===tab);
+  if(b===tab){document.querySelectorAll('.view').forEach(v=>v.classList.toggle('on',v===view));
+    nav.querySelectorAll('button').forEach(x=>x.classList.toggle('on',x===tab));$('play').hidden=true;connect()}
+  else b.classList.add('on');
+  if(b!==tab)tab.classList.remove('on')});
+let paused=false,rt=0,abortAt=0,listening=false,cur=null,T=null,opened='',busy=false,tg=null;
+function connect(){
+  if(!db){firebase.initializeApp(firebaseConfig);db=firebase.database()}
+  if(listening)return;listening=true;
+  db.ref('tournaments').limitToLast(20).on('value',s=>{
+    const all=s.val()||{},box=$('tlist');box.innerHTML=Object.keys(all).length?'':'Турниров пока нет. Создайте первый.';
+    for(const id of Object.keys(all).reverse()){const t=all[id],d=document.createElement('div');d.className='game t';
+      d.innerHTML='<span><b></b><br><small></small></span>';
+      d.querySelector('b').textContent=t.tc+' '+TC[t.tc]+' '+kind(t);
+      d.querySelector('small').textContent='Игроков: '+Object.keys(t.players||{}).length+'. '+state(t);
+      d.onclick=()=>show(id);box.append(d)}
+  },()=>$('tlist').textContent='Нет доступа. Обновите правила базы в Firebase.');
+}
+const kind=t=>t.type==='arena'?'Арена':'Швейцарка';
+const state=t=>t.status==='lobby'?'Идёт набор':t.status==='done'?'Завершён':t.type==='arena'?'Осталось минут: '+Math.max(0,Math.ceil((t.ends-now())/60000)):'Тур '+t.round+' из '+t.rounds;
+$('ttype').onchange=e=>{const a=e.target.value==='arena';$('tmin').hidden=!a;$('trounds').hidden=a};
+$('tnew').onclick=async()=>{connect();const r=db.ref('tournaments').push();
+  try{await r.set({type:$('ttype').value,min:+$('tmin').value,host:pid,tc:$('ttc').value,rounds:+$('trounds').value,status:'lobby',round:0});show(r.key)}
+  catch(e){$('tlist').textContent='Нет доступа. Обновите правила базы в Firebase.'}};
+function show(id){
+  if(cur)db.ref('tournaments/'+cur).off();cur=id;
+  db.ref('tournaments/'+id).on('value',s=>{T=s.val();if(T){draw();host();mine()}});
+}
+const pairs=r=>Object.values(T.pairs?.[r]||{});
+function table(){
+  const P={};for(const [id,p] of Object.entries(T.players||{}))P[id]={...p,id,pts:0,met:[],col:0,bye:false};
+  for(let r=1;r<=T.round;r++)for(const g of pairs(r)){const w=P[g.w],b=P[g.b];if(!w)continue;
+    if(!b){w.pts++;w.bye=true;continue}
+    w.met.push(b.id);b.met.push(w.id);w.col++;b.col--;
+    if(g.res!=null){w.pts+=g.res;b.pts+=1-g.res}}
+  return Object.values(P).sort((a,b)=>b.pts-a.pts||b.elo-a.elo);
+}
+function pairing(){
+  const list=table(),out=[];
+  if(list.length%2){const x=[...list].reverse().find(p=>!p.bye)||list[list.length-1];list.splice(list.indexOf(x),1);out.push({w:x.id,res:1})}
+  let steps=0;
+  const solve=(a,strict)=>{if(!a.length)return[];const [p,...rest]=a;
+    for(const q of rest){if(strict&&(p.met.includes(q.id)||++steps>20000))continue;
+      const s=solve(rest.filter(x=>x!==q),strict);if(s)return[[p,q],...s]}return null};
+  for(const [p,q] of solve(list,true)||solve(list,false)){
+    const [w,b]=p.col<=q.col?[p,q]:[q,p];out.push({w:w.id,b:b.id,game:db.ref('games').push().key})}
+  return out;
+}
+async function next(){
+  if(busy)return;busy=true;
+  try{const ref0=db.ref('tournaments/'+cur);
+    if(T.type!=='arena'&&T.status==='play'&&T.round>=T.rounds)await ref0.update({status:'done'});
+    else if(T.type==='arena')await ref0.update({status:'play',round:1,ends:now()+T.min*60000});
+    else{const r=T.round+1;await ref0.update({status:'play',round:r,['pairs/'+r]:pairing()})}
+  }finally{busy=false}
+}
+async function arena(){
+  if(busy)return;busy=true;
+  try{const t=db.ref('tournaments/'+cur);
+    if(now()>T.ends){await t.update({status:'done',ready:null});return}
+    const list=pairs(1),taken=new Set(list.filter(g=>g.res==null).flatMap(g=>[g.w,g.b]));
+    const free=table().filter(p=>T.ready?.[p.id]&&!taken.has(p.id)),up={};
+    while(free.length>1){const a=free.shift();let i=free.findIndex(q=>a.met[a.met.length-1]!==q.id);if(i<0)i=0;
+      const b=free.splice(i,1)[0],[w,bl]=a.col<=b.col?[a,b]:[b,a],k=db.ref('games').push().key;
+      up['pairs/1/'+k]={w:w.id,b:bl.id,game:k};up['ready/'+w.id]=null;up['ready/'+bl.id]=null}
+    if(Object.keys(up).length)await t.update(up);
+  }finally{busy=false}
+}
+setInterval(()=>{if(T&&T.status==='play'&&T.type==='arena'){if(T.host===pid)arena();mine()}
+  if(tg&&ref&&ref.key===tg.game&&!over&&hist.length<2&&Date.now()>abortAt)finish('Победили '+(S.t==='w'?'чёрные':'белые')+': нет первого хода')},2000);
+function host(){if(T.type==='arena')return;if(T.host===pid&&T.status==='play'&&pairs(T.round).every(g=>g.res!=null))setTimeout(next,0)}
+async function closeRound(){
+  for(const [n,g] of Object.entries(T.pairs[T.round])){if(g.res!=null)continue;
+    const here=(await db.ref('games/'+g.game+'/here').get()).val()||{};
+    await db.ref(`tournaments/${cur}/pairs/${T.round}/${n}/res`).set(here.w&&!here.b?1:here.b&&!here.w?0:.5)}
+}
+function draw(){
+  const box=$('tone');box.hidden=false;box.innerHTML='';
+  const add=(tag,text,fn)=>{const e=document.createElement(tag);e.textContent=text;if(fn){e.className='btn main';e.onclick=fn}box.append(e);return e};
+  add('h2',T.tc+' '+kind(T));add('p',state(T));
+  if(T.status==='lobby'){
+    if(!T.players?.[pid])add('button','Участвовать',()=>db.ref(`tournaments/${cur}/players/${pid}`).set({nick:prof.nick,elo:prof.elo}));
+    else add('p','Вы участвуете. Ждём начала.');
+    if(T.host===pid&&Object.keys(T.players||{}).length>1)add('button','Начать турнир',next);
+  }
+  table().forEach((p,i)=>{const d=add('div','');d.className='game';d.innerHTML='<span></span><b></b>';
+    d.firstChild.textContent=(i+1)+'. '+p.nick+' ('+p.elo+')';d.lastChild.textContent=p.pts});
+  if(T.status==='play'&&T.type==='arena'){
+    if(!T.players?.[pid])add('button','Участвовать',()=>db.ref(`tournaments/${cur}/players/${pid}`).set({nick:prof.nick,elo:prof.elo}));
+    else{add('p',paused?'Вы на паузе':'Ищем вам соперника…');
+      add('button',paused?'Продолжить':'Пауза',()=>{paused=!paused;if(paused)db.ref(`tournaments/${cur}/ready/${pid}`).remove();draw();mine()})}
+  }
+  if(T.status==='play'){
+    const g=pairs(T.round).find(g=>g.res==null&&(g.w===pid||g.b===pid));
+    if(g)add('button','Открыть мою партию',()=>open(g));
+    if(T.host===pid&&T.type!=='arena')add('button','Завершить тур досрочно',closeRound);
+  }
+}
+function mine(){
+  if(T.status!=='play')return;
+  const n=pairs(T.round).findIndex(g=>g.res==null&&(g.w===pid||g.b===pid)),g=pairs(T.round)[n];
+  const free=over||mode!=='online';
+  if(g&&opened!==g.game&&free)open(g);
+  if(!g&&free&&!rt&&!paused&&T.type==='arena'&&T.players?.[pid]&&!T.ready?.[pid]){const id=cur;rt=setTimeout(()=>{rt=0;
+    if(paused||id!==cur||T.status!=='play')return;const r=db.ref(`tournaments/${id}/ready/${pid}`);r.onDisconnect().remove();r.set(true)},5000)}
+}
+function open(g){
+  const n=Object.entries(T.pairs[T.round]).find(e=>e[1].game===g.game)[0];
+  if(opened!==g.game||!ref){leave();opened=g.game;tc=T.tc;me=g.w===pid?'w':'b';ref=db.ref('games/'+g.game);
+    tg={path:`tournaments/${cur}/pairs/${T.round}/${n}/res`,game:g.game};ref.child('here/'+me).set(true);listen(true);abortAt=Date.now()+60000}
+  nav.children[1].click();
+}
+const prev=render;render=()=>{prev();
+  if(tg&&over&&ref&&ref.key===tg.game){
+    const res=/^(Ничья|Пат)/.test(over)?.5:/вышел/.test(over)?(me==='w'?1:0):over.includes('белые')?1:0;
+    db.ref(tg.path).transaction(v=>v==null?res:undefined);tg=null}};
+reset();
+})();
+</script>
+<script>
+(()=>{const r=render;render=()=>{r();
+  if(mode==='online'&&over&&over.includes('Победили '))$('status').textContent=(over.includes('Победили '+(me==='w'?'белые':'чёрные'))?'🏆 Вы победили. ':'Вы проиграли. ')+over}})();
+</script>
+<script>
+(()=>{
+const box=document.createElement('div');box.className='card';
+box.innerHTML='<button class="btn main" id="ago">Анализ партии</button> <span id="anav" hidden><button class="btn" id="aprev">◀</button> <button class="btn" id="anext">▶</button></span><p id="atext"></p><p id="asum"></p>';
+$('main').querySelector('aside').prepend(box);
+let engine,pos=[],list=[],ev=[],best=[],marks=[],k=0,run=0,on=false;
+const say=t=>$('atext').textContent=t;
+const fen=s=>{let r=[];for(let y=0;y<8;y++)r.push(s.b.slice(y*8,y*8+8).join('').replace(/ +/g,m=>m.length));
+  return r.join('/')+' '+s.t+' '+(s.c||'-')+' '+(s.ep<0?'-':name(s.ep))+' '+s.half+' 1'};
+function boot(){return engine||(engine=new Promise((ok,no)=>{
+  const w=new Worker(URL.createObjectURL(new Blob(['importScripts("https://cdnjs.cloudflare.com/ajax/libs/stockfish.js/10.0.2/stockfish.js")'],{type:'text/javascript'})));
+  const t=setTimeout(()=>no(),30000);w.onerror=()=>no();
+  w.onmessage=e=>{if(e.data==='uciok'){clearTimeout(t);ok(w)}};w.postMessage('uci')}).catch(e=>{engine=null;throw e}))}
+// оценка с точки зрения белых
+function look(w,s){
+  if(!s.b.some((p,i)=>p!==' '&&color(p)===s.t&&moves(s,i).length))return Promise.resolve({cp:inCheck(s.b,s.t)?(s.t==='w'?-10000:10000):0,best:''});
+  return new Promise(ok=>{let cp=0;const sign=s.t==='w'?1:-1;
+    w.onmessage=e=>{const l=String(e.data),m=l.match(/score (cp|mate) (-?\d+)/);
+      if(m)cp=sign*(m[1]==='cp'?+m[2]:(+m[2]>0?10000:-10000));
+      if(l.startsWith('bestmove'))ok({cp,best:l.split(' ')[1]})};
+    w.postMessage('position fen '+fen(s));w.postMessage('go depth 12')});
+}
+const chance=cp=>1/(1+10**(-cp/400));
+function show(n){
+  k=Math.max(0,Math.min(list.length,n));S=pos[k];hist=list.slice(0,k);sel=null;over=null;render();
+  const b=best[k];
+  if(b)for(const e of $('board').children){const sq=name(+e.dataset.i);if(sq===b.slice(0,2)||sq===b.slice(2,4))e.classList.add('sel')}
+  $('status').textContent='Разбор. Ход '+k+' из '+list.length;
+  const v=ev[k];
+  say((Math.abs(v)>=10000?(v>0?'Белые ставят мат':'Чёрные ставят мат'):'Оценка: '+(v>0?'+':'')+(v/100).toFixed(1))+(k?'. '+marks[k-1]:''));
+}
+$('ago').onclick=async()=>{
+  if(on||mode==='wait'||(mode==='online'&&!over)){say('Анализ доступен после окончания партии');return}
+  let game=hist.slice();
+  try{if(!game.length)game=JSON.parse(localStorage.chessLast||'[]')}catch(e){}
+  if(!game.length){say('Сначала сыграйте партию');return}
+  const id=++run;say('Загружаем движок…');
+  let w;try{w=await boot()}catch(e){say('Не удалось загрузить движок. Проверьте интернет');return}
+  if(id!==run)return;
+  if(ref){ref.off();ref=null}
+  mode='wait';on=true;list=game;pos=[start()];ev=[];best=[];marks=[];
+  for(const m of list){const s=pos[pos.length-1];pos.push(apply(s,moves(s,m.f).find(v=>v.to===m.to),m.promo))}
+  for(let i=0;i<pos.length;i++){
+    say('Анализируем: '+i+' / '+list.length);
+    const r=await look(w,pos[i]);if(id!==run)return;ev[i]=r.cp;best[i]=r.best;
+  }
+  const acc={w:[],b:[]},bad={w:0,b:0};
+  const BOOK=['e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6 b1c3 a7a6', 'e2e4 c7c5 g1f3 b8c6 d2d4 c5d4 f3d4 g8f6 b1c3 e7e5', 'e2e4 c7c5 g1f3 e7e6 d2d4 c5d4 f3d4 a7a6', 'e2e4 c7c5 b1c3 b8c6 g2g3 g7g6', 'e2e4 c7c5 c2c3 d7d5 e4d5 d8d5', 'e2e4 e7e5 g1f3 b8c6 f1b5 a7a6 b5a4 g8f6 e1g1 f8e7', 'e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 c2c3 g8f6', 'e2e4 e7e5 g1f3 g8f6 f3e5 d7d6', 'e2e4 e7e6 d2d4 d7d5 b1c3 g8f6', 'e2e4 c7c6 d2d4 d7d5 b1c3 d5e4 c3e4 c8f5', 'd2d4 d7d5 c2c4 e7e6 b1c3 g8f6 c1g5 f8e7', 'd2d4 d7d5 c2c4 c7c6 g1f3 g8f6', 'd2d4 g8f6 c2c4 g7g6 b1c3 f8g7 e2e4 d7d6', 'd2d4 g8f6 c2c4 e7e6 b1c3 f8b4', 'd2d4 d7d5 c1f4 g8f6 e2e3 c7c5', 'c2c4 e7e5 b1c3 g8f6', 'g1f3 d7d5 g2g3 g8f6'];
+  let line='';list.forEach((m,i)=>{line+=(i?' ':'')+name(m.f)+name(m.to);const book=BOOK.some(b=>(b+' ').startsWith(line+' '));const c=pos[i].t,sg=c==='w'?1:-1,loss=Math.max(0,chance(sg*ev[i])-chance(sg*ev[i+1]));
+    const top=best[i]&&best[i].slice(0,4)===name(m.f)+name(m.to);
+    marks[i]=book?'📖 Дебютный ход':top?'★ Лучший ход':loss>.2?'?? Грубая ошибка':loss>.1?'? Ошибка':loss>.05?'?! Неточность':'✓ Хороший ход';
+    if(!top&&!book&&loss>.2)bad[c]++;
+    acc[c].push(top||book?100:Math.max(0,Math.min(100,103.17*Math.exp(-.04354*loss*100)-3.17)))});
+  const avg=a=>a.length?Math.round(a.reduce((x,y)=>x+y,0)/a.length):100;
+  $('asum').textContent='Точность белых: '+avg(acc.w)+'%. Точность чёрных: '+avg(acc.b)+'%. Грубых ошибок: '+bad.w+' и '+bad.b+'.';
+  $('anav').hidden=false;on=false;show(list.length);
+};
+$('aprev').onclick=()=>{if(mode==='wait'&&!on)show(k-1)};
+$('anext').onclick=()=>{if(mode==='wait'&&!on)show(k+1)};
+const r0=reset;reset=()=>{run++;on=false;$('anav').hidden=true;say('');$('asum').textContent='';r0()};
+const r1=render;render=()=>{r1();if(over&&hist.length){try{localStorage.chessLast=JSON.stringify(hist)}catch(e){}}};
+})();
+</script>
+<script>
+(()=>{
+const D=`Время на партию|Time control
+Турниры|Tournaments
+Турниров пока нет. Создайте первый.|No tournaments yet. Create one.
+Создать турнир|Create tournament
+Арена|Arena
+Минут: |Minutes: 
+Осталось минут: |Minutes left: 
+Вы на паузе|Paused
+Ищем вам соперника…|Finding you an opponent…
+Продолжить|Resume
+Пауза|Pause
+Швейцарка|Swiss
+Туров: |Rounds: 
+Тур |Round 
+ из | of 
+Игроков: |Players: 
+Идёт набор|Open for sign-up
+Завершён|Finished
+Участвовать|Join
+Вы участвуете. Ждём начала.|You are in. Waiting for the start.
+Начать турнир|Start tournament
+Открыть мою партию|Open my game
+Завершить тур досрочно|End round early
+Нет доступа. Обновите правила базы в Firebase.|No access. Update your Firebase database rules.
+Ничья: время вышло, а мат поставить нечем|Draw: time out, no mating material
+: время вышло|: on time
+Пуля|Bullet
+Блиц|Blitz
+Рапид|Rapid
+Вы победили. |You won. 
+Вы проиграли. |You lost. 
+: обрыв связи|: connection lost
+: игрок покинул партию|: player left the game
+: сдача|: resignation
+: нет первого хода|: no first move
+Анализ доступен после окончания партии|Analysis is available after the game ends
+Анализ партии|Analyze game
+Сначала сыграйте партию|Play a game first
+Загружаем движок…|Loading the engine…
+Не удалось загрузить движок. Проверьте интернет|Could not load the engine. Check your connection
+Анализируем: |Analyzing: 
+Разбор. Ход |Review. Move 
+Белые ставят мат|White has a forced mate
+Чёрные ставят мат|Black has a forced mate
+Оценка: |Evaluation: 
+Лучший ход|Best move
+Дебютный ход|Book move
+Хороший ход|Good move
+Грубая ошибка|Blunder
+Грубых ошибок: |Blunders: 
+Неточность|Inaccuracy
+Ошибка|Mistake
+Точность белых: |White accuracy: 
+Точность чёрных: |Black accuracy: 
+Шахматы онлайн|Online chess
 Шахматы|Chess
 Найти игру|Find game
 Новый соперник|New opponent
@@ -415,7 +696,6 @@ const D=`Шахматы онлайн|Online chess
 Ничья по согласию|Draw by agreement
 Победили белые|White wins
 Победили чёрные|Black wins
-: соперник сдался|: opponent resigned
 : соперник сдал|: opponent resigned
 : соперник вышел|: opponent left
 Соперник вышел из игры|Opponent left the game

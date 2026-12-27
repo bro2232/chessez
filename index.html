@@ -54,6 +54,7 @@ input#nick{padding:8px;border-radius:8px;border:0}
 
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
 <script>
 // ===== ВСТАВЬТЕ СЮДА НАСТРОЙКИ СВОЕГО ПРОЕКТА FIREBASE =====
 const firebaseConfig = {
@@ -171,7 +172,7 @@ async function tap(i){
   if(sel!==null&&moves(S,sel).some(m=>m.to===i)){
     const f=sel;let promo;
     if(S.b[f].toLowerCase()==='p'&&(i<8||i>55))promo=await ask('Во что превратить пешку?',[['Ферзь','q'],['Ладья','r'],['Слон','b'],['Конь','n']]);
-    if(mode==='online'){sel=null;ref.child('moves/'+hist.length).set({f,to:i,promo:promo||'',at:firebase.database.ServerValue.TIMESTAMP})}
+    if(mode==='online'){sel=null;ref.child('moves/'+hist.length).set({f,to:i,promo:promo||'',at:firebase.database.ServerValue.TIMESTAMP,c:me})}
     else play(f,i,promo);
     return;
   }
@@ -187,6 +188,11 @@ function beep(){if(!$('sound').checked)return;try{ac=ac||new AudioContext();cons
 function finish(text){if(mode==='online')ref.child('end').set(text);else{over=text;render()}}
 
 // ---------- онлайн ----------
+let logging;
+function login(){return logging||(logging=(async()=>{
+  if(!db){firebase.initializeApp(firebaseConfig);db=firebase.database()}
+  const c=await firebase.auth().signInAnonymously();if(window.setPid)setPid(c.user.uid);
+})().catch(e=>{logging=null;$('status').textContent='Не удалось войти. Проверьте интернет и включите Anonymous в Firebase';throw e}))}
 let tc='5+0',wkey='waiting/5+0',stamp=0;
 function listen(t){mode='online';reset();share();
     ref.child('moves').on('child_added',s=>{const m=s.val();if(+s.key===hist.length){stamp=m.at;play(m.f,m.to,m.promo)}});
@@ -205,7 +211,7 @@ function leave(){
 async function find(){
   if(!firebaseConfig.databaseURL){$('status').textContent='Сначала вставьте настройки Firebase в код';return}
   leave();
-  if(!db){firebase.initializeApp(firebaseConfig);db=firebase.database()}
+  await login();
   mode='wait';reset();$('status').textContent='Ищем соперника…';
   myId=db.ref('games').push().key;
   let taken=null;
@@ -255,7 +261,7 @@ let prof={nick:'Игрок',ava:'🦊',img:'',elo:1200,set:'solid'},opp=null,rat
 try{Object.assign(prof,JSON.parse(localStorage.chessProf||'{}'))}catch(e){}
 const keep=()=>{try{localStorage.chessProf=JSON.stringify(prof)}catch(e){}};
 function share(){
-  opp=null;ref.child('players/'+me).set({nick:prof.nick,ava:prof.ava,img:prof.img,elo:prof.elo});
+  opp=null;ref.child('players/'+me).set({uid:firebase.auth().currentUser.uid,nick:prof.nick,ava:prof.ava,img:prof.img,elo:prof.elo});
   ref.child('players/'+other(me)).on('value',s=>{if(s.val()){opp=s.val();render()}});
 }
 function rate(score){
@@ -424,6 +430,7 @@ $('games').previousElementSibling.before(h,sel1);
 // ---------- турниры ----------
 let pid;try{pid=localStorage.chessPid}catch(e){}
 if(!pid){pid='p'+Math.random().toString(36).slice(2,11);try{localStorage.chessPid=pid}catch(e){}}
+window.setPid=u=>pid=u;
 const view=document.createElement('section');view.className='view';
 view.innerHTML=`<h2>Турниры</h2><div class="card"><select id="ttype"><option value="swiss">Швейцарка</option><option value="arena">Арена</option></select> <select id="ttc">${opts}</select> <select id="trounds"><option value="3">Туров: 3</option><option value="5">Туров: 5</option><option value="7">Туров: 7</option></select> <select id="tmin" hidden><option value="15">Минут: 15</option><option value="30">Минут: 30</option><option value="60">Минут: 60</option></select> <button class="btn main" id="tnew">Создать турнир</button></div><div class="card" id="tlist"></div><div class="card" id="tone" hidden></div>`;
 $('app').append(view);
@@ -435,8 +442,8 @@ nav.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return
   else b.classList.add('on');
   if(b!==tab)tab.classList.remove('on')});
 let paused=false,rt=0,abortAt=0,listening=false,cur=null,T=null,opened='',busy=false,tg=null;
-function connect(){
-  if(!db){firebase.initializeApp(firebaseConfig);db=firebase.database()}
+async function connect(){
+  await login();
   if(listening)return;listening=true;
   db.ref('tournaments').limitToLast(20).on('value',s=>{
     const all=s.val()||{},box=$('tlist');box.innerHTML=Object.keys(all).length?'':'Турниров пока нет. Создайте первый.';
@@ -450,7 +457,7 @@ function connect(){
 const kind=t=>t.type==='arena'?'Арена':'Швейцарка';
 const state=t=>t.status==='lobby'?'Идёт набор':t.status==='done'?'Завершён':t.type==='arena'?'Осталось минут: '+Math.max(0,Math.ceil((t.ends-now())/60000)):'Тур '+t.round+' из '+t.rounds;
 $('ttype').onchange=e=>{const a=e.target.value==='arena';$('tmin').hidden=!a;$('trounds').hidden=a};
-$('tnew').onclick=async()=>{connect();const r=db.ref('tournaments').push();
+$('tnew').onclick=async()=>{await connect();const r=db.ref('tournaments').push();
   try{await r.set({type:$('ttype').value,min:+$('tmin').value,host:pid,tc:$('ttc').value,rounds:+$('trounds').value,status:'lobby',round:0});show(r.key)}
   catch(e){$('tlist').textContent='Нет доступа. Обновите правила базы в Firebase.'}};
 function show(id){
@@ -863,6 +870,7 @@ const D=`Время на партию|Time control
 Профессиональный подход. Минимум ошибок.|Professional approach. Few mistakes.
 Серость|Greyness
 Мастер шахмат. Почти не ошибается. Главный босс.|Chess master. Rarely errs. Final boss.
+Не удалось войти. Проверьте интернет и включите Anonymous в Firebase|Sign-in failed. Check your connection and enable Anonymous in Firebase
 Шахматы онлайн|Online chess
 Шахматы|Chess
 Найти игру|Find game
